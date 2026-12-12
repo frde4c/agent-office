@@ -1,0 +1,16 @@
+# Only ship application sources. Keep personal notes, exports and app data local.
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/office.py
+!/engine.py
+!/providers.py
+!/start.cmd
+!/web/
+!/web/*.css
+!/web/*.html
+!/web/*.js
+!/web/*.svg
+!/tests/
+!/tests/test_*.py
