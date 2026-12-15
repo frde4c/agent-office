@@ -7,6 +7,11 @@
 !/engine.py
 !/providers.py
 !/start.cmd
+!/desktop.py
+!/requirements-desktop.txt
+!/build-desktop.cmd
+!/AgentOffice.ico
+!/AgentOffice.spec
 !/web/
 !/web/*.css
 !/web/*.html
@@ -14,3 +19,9 @@
 !/web/*.svg
 !/tests/
 !/tests/test_*.py
+!/tests/test_*.cjs
+!/tests/fakes/
+!/tests/fakes/*.py
+!/phase4_qa/
+!/phase4_qa/test_handoff.py
+!/phase4_qa/check_export.cjs
