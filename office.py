@@ -22,11 +22,22 @@ ROOT = Path(__file__).resolve().parent
 WEB = ROOT / "web"
 STATIC = {"/" + f.name: f for f in WEB.iterdir() if f.suffix in (".css", ".js", ".svg", ".html")}
 STATIC["/"] = WEB / "index.html"
-APP_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else ROOT
-DB = Path(os.environ.get("AGENT_OFFICE_HOME", APP_DIR / "local")) / "office.sqlite3"
+
+
+def workspace_dir():
+    if os.environ.get("AGENT_OFFICE_HOME"):
+        return Path(os.environ["AGENT_OFFICE_HOME"])
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/Agent Office"
+    app_dir = Path(sys.executable).parent if getattr(sys, "frozen", False) else ROOT
+    return app_dir / "local"
+
+
+DB = workspace_dir() / "office.sqlite3"
 LOCK = RLock()
 NONCE = secrets.token_hex(24)
 on_result = None
+on_minimize = None
 
 _SSE_LOCK = RLock()
 _SSE_CLIENTS = set()
@@ -335,6 +346,12 @@ def execute_run(tid, run_id):
 
 def process(p):
     op = p["op"]
+    if op == "minimize":
+        minimize = on_minimize
+        if minimize is None:
+            raise ValueError("데스크톱 앱에서만 최소화할 수 있습니다.")
+        minimize()
+        return True
     if op == "check_auth":
         agent = p.get("agent")
         providers.refresh_auth([agent] if agent else None)
@@ -359,6 +376,7 @@ def process(p):
             prov = providers.details()
             return dict(
                 data=s,
+                desktop=on_minimize is not None,
                 available={k: v["detected"] for k, v in prov.items()},
                 providers=prov,
                 prefs=read_prefs(),

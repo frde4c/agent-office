@@ -7,9 +7,11 @@
 !/engine.py
 !/providers.py
 !/start.cmd
+!/start.command
 !/desktop.py
 !/requirements-desktop.txt
 !/build-desktop.cmd
+!/build-desktop.command
 !/AgentOffice.ico
 !/AgentOffice.spec
 !/web/

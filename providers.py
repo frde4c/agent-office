@@ -4,8 +4,11 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 from threading import Event, Lock, Thread
@@ -85,7 +88,7 @@ _CANCELLED_KEYS = set()  # cancel keys requested before Popen registration
 
 
 def _effective_path():
-    """Merge process PATH with fresh Windows Registry PATH so newly installed CLIs work without reboot."""
+    """GUI에서 실행할 때 빠질 수 있는 CLI 설치 경로를 현재 PATH 뒤에 추가합니다."""
     parts = []
 
     def add_list(raw):
@@ -98,7 +101,17 @@ def _effective_path():
 
     add_list(os.environ.get("PATH", ""))
 
-    if os.name == "nt":
+    if sys.platform == "darwin":
+        home = Path.home()
+        for directory in (
+            home / ".local/bin", home / ".npm-global/bin", home / ".volta/bin",
+            home / ".nvm/current/bin", home / ".bun/bin", home / ".agy/bin",
+            home / ".gemini/antigravity/bin",
+            Path("/opt/homebrew/bin"), Path("/usr/local/bin"),
+        ):
+            if directory.is_dir() and str(directory) not in parts:
+                parts.append(str(directory))
+    elif os.name == "nt":
         try:
             import winreg
             reg_paths = [
@@ -727,6 +740,24 @@ def _claude_statusline_paths():
     return paths
 
 
+def _start_cli(cmd, *, cwd, env, stdin):
+    """취소와 시간 초과 처리 시 앱과 분리된 CLI 프로세스 그룹만 종료합니다."""
+    return subprocess.Popen(
+        cmd, cwd=cwd, env=env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=os.name == "posix",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+    )
+
+
+def _close_pipes(proc):
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        if pipe and not pipe.closed:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+
 def _query_codex_quota(path):
     """Query official `codex -s read-only -a never app-server` JSON-RPC `account/rateLimits/read` (zero model calls)."""
     from threading import Timer
@@ -744,15 +775,7 @@ def _query_codex_quota(path):
             timed_out = False
             watchdog = None
             try:
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=tmp,
-                    env=_clean_env(),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-                )
+                proc = _start_cli(cmd, cwd=tmp, env=_clean_env(), stdin=subprocess.PIPE)
 
                 def _on_timeout():
                     nonlocal timed_out
@@ -788,12 +811,7 @@ def _query_codex_quota(path):
                 if watchdog:
                     watchdog.cancel()
                 if proc:
-                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                        if pipe:
-                            try:
-                                pipe.close()
-                            except OSError:
-                                pass
+                    _close_pipes(proc)
                     _kill_process_tree(proc)
     except (OSError, ValueError):
         return {"available": False, "source": "codex_app_server", "reason": "Codex 한도 조회 중 오류가 발생했습니다."}
@@ -809,15 +827,7 @@ def _query_agy_quota(path):
     proc = None
     try:
         with tempfile.TemporaryDirectory(prefix="ao-q-") as tmp:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=tmp,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-            )
+            proc = _start_cli(cmd, cwd=tmp, env=env, stdin=subprocess.DEVNULL)
             stdout_b, _ = proc.communicate(timeout=12)
             if proc.returncode != 0:
                 return {"available": False, "source": "agy_usage", "reason": "agy usage --json 조회 실패 (v1.5.22 이상 및 로그인 필요)"}
@@ -967,15 +977,7 @@ def _query_claude_usage(path):
     try:
         with tempfile.TemporaryDirectory(prefix="ao-q-") as tmp:
             try:
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=tmp,
-                    env=_clean_env(),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-                )
+                proc = _start_cli(cmd, cwd=tmp, env=_clean_env(), stdin=subprocess.DEVNULL)
                 stdout_b, _ = proc.communicate(timeout=18)
                 return _parse_claude_usage_report(stdout_b.decode("utf-8", "replace"))
             finally:
@@ -1091,6 +1093,26 @@ def refresh_quota_async(agents=None, on_done=None):
     Thread(target=_worker, daemon=True).start()
 
 
+def _mac_login(cmd, env):
+    # Terminal이 새로 읽은 셸 설정에서 API 키를 상속하지 않도록 로그인 환경을 제한합니다.
+    script = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix="AgentOffice-", suffix=".command", delete=False,
+        ) as f:
+            script = Path(f.name)
+            f.write('#!/bin/sh\n/bin/rm -f "$0"\ncd "$HOME" || exit 1\n')
+            f.write('exec /usr/bin/env -i HOME="$HOME" USER="$USER" SHELL="$SHELL" TERM="$TERM" '
+                    'TMPDIR="$TMPDIR" LANG="${LANG:-en_US.UTF-8}" '
+                    + shlex.join(["PATH=" + env["PATH"], *cmd]) + "\n")
+        script.chmod(0o700)
+        subprocess.run(["/usr/bin/open", "-a", "Terminal", str(script)], env=env, check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        if script:
+            script.unlink(missing_ok=True)
+        raise ValueError("터미널을 열 수 없습니다. 터미널에서 직접 CLI에 로그인하세요.") from exc
+
+
 def launch_login(agent):
     """Open an interactive official CLI login window so the user can sign in with one click."""
     if agent not in TOOLS:
@@ -1103,6 +1125,14 @@ def launch_login(agent):
     with _AUTH_LOCK:
         _AUTH_CACHE.pop(agent, None)
     env = _clean_env()
+    if os.name != "nt":
+        args = ["auth", "login"] if agent == "Claude" else ["login"]
+        if sys.platform == "darwin":
+            _mac_login([path, *args], env)
+        else:
+            subprocess.Popen([path, *args], cwd=str(Path.home()), env=env)
+        return True
+
     env["AO_CLI"] = path
     if agent == "Codex":
         ps_cmd = "Write-Host '=== Codex 공식 로그인 (브라우저에서 로그인 후 창을 닫고 앱에서 다시 확인을 누르세요) ==='; & $env:AO_CLI login"
@@ -1111,16 +1141,12 @@ def launch_login(agent):
     else:
         ps_cmd = "Write-Host '=== Antigravity(agy) 공식 로그인 (로그인 완료 후 창을 닫으세요) ==='; & $env:AO_CLI login"
 
-    if os.name == "nt":
-        subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-NoExit", "-Command", ps_cmd],
-            cwd=str(Path.home()),
-            env=env,
-            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
-        )
-    else:
-        args = ["login"] if agent in ("Codex", "Gemini") else ["auth", "login"]
-        subprocess.Popen([path, *args], cwd=str(Path.home()), env=env)
+    subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-NoExit", "-Command", ps_cmd],
+        cwd=str(Path.home()),
+        env=env,
+        creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+    )
     return True
 
 
@@ -1265,10 +1291,20 @@ def _sanitize_diagnostic(raw_text):
 
 
 def _kill_process_tree(proc):
-    """Terminate a child process AND its entire Windows subprocess tree (prevents orphaned node.exe under .cmd)."""
-    if proc is None or proc.poll() is not None:
+    """_start_cli로 시작한 CLI와 해당 하위 프로세스를 함께 종료합니다."""
+    if proc is None or proc.returncode is not None:
         return
-    if os.name == "nt":
+    if os.name == "posix":
+        # 최상위 CLI가 먼저 끝나도 파이프를 상속한 자식이 남을 수 있어 poll() 전에 그룹을 종료합니다.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=3)
+            return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    elif os.name == "nt":
+        if proc.poll() is not None:
+            return
         try:
             res = subprocess.run(
                 ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
@@ -1306,7 +1342,7 @@ def cancel(cancel_key):
 
 
 def _exec_cli(agent, prompt, schema_obj, cancel_key=None, timeout=240):
-    """Execute official CLI via Popen so process-tree cancellation works safely on Windows."""
+    """공식 CLI를 취소 가능한 프로세스 그룹에서 실행합니다."""
     path = discover().get(agent)
     if not path:
         if agent == "Gemini" and detect_legacy_gemini():
@@ -1337,7 +1373,6 @@ def _exec_cli(agent, prompt, schema_obj, cancel_key=None, timeout=240):
         if os.name == "nt" and path.lower().endswith((".cmd", ".bat")):
             cmd = ["cmd.exe", "/d", "/c", path, *options[agent]]
         env = _clean_env()
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         cancelled = Event()
         proc = None
         try:
@@ -1346,15 +1381,7 @@ def _exec_cli(agent, prompt, schema_obj, cancel_key=None, timeout=240):
                     if cancel_key in _CANCELLED_KEYS:
                         _CANCELLED_KEYS.discard(cancel_key)
                         return "cancelled", "사용자 요청으로 실행을 취소했습니다.", ""
-            proc = subprocess.Popen(
-                cmd,
-                cwd=tmp,
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                creationflags=flags,
-            )
+            proc = _start_cli(cmd, cwd=tmp, env=env, stdin=subprocess.PIPE)
             if cancel_key:
                 pre_cancelled = False
                 with _PROC_LOCK:
@@ -1392,6 +1419,8 @@ def _exec_cli(agent, prompt, schema_obj, cancel_key=None, timeout=240):
                 with _PROC_LOCK:
                     _RUNNING_PROCS.pop(cancel_key, None)
                     _CANCELLED_KEYS.discard(cancel_key)
+            if proc:
+                _close_pipes(proc)
 
 
 def run(agent, prompt, cancel_key=None):

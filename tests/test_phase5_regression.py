@@ -306,7 +306,7 @@ class Phase5RegressionTest(unittest.TestCase):
                 self.assertTrue(q2["available"])
                 self.assertEqual(q2["windows"][0]["left_pct"], 91)
 
-    def test_fake_cli_windows_cmd_cancel_kills_grandchild_process_tree(self):
+    def test_fake_cli_cancel_kills_grandchild_process_tree(self):
         wrapper = self._make_fake_wrapper("fake_sleep.cmd")
         child_pid_file = self.tmp_dir / "grandchild.pid"
         result_box = {}
@@ -333,7 +333,7 @@ class Phase5RegressionTest(unittest.TestCase):
         self.assertEqual(result_box["out"][0], "cancelled")
         # Give OS a brief moment to reap the terminated grandchild PID
         time.sleep(0.3)
-        self.assertFalse(_pid_alive(child_pid), f"Grandchild PID {child_pid} leaked after Windows .cmd cancel!")
+        self.assertFalse(_pid_alive(child_pid), f"취소 후 하위 프로세스 {child_pid}가 남았습니다.")
 
 
 if __name__ == "__main__":

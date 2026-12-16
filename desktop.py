@@ -1,6 +1,5 @@
-"""Windows desktop entry point. No external browser or fixed HTTP port."""
+"""Windows and macOS desktop entry point. No external browser or fixed HTTP port."""
 import ctypes
-from ctypes import wintypes
 import hashlib
 import queue
 import secrets
@@ -26,6 +25,11 @@ class DesktopHandler(office.Handler):
 
 
 def run():
+    if sys.platform == "darwin":
+        return _serve()
+
+    from ctypes import wintypes
+
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
     kernel.CreateEventW.restype = wintypes.HANDLE
@@ -42,21 +46,25 @@ def run():
         return
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AgentOffice.Workspace")
     try:
-        with office.workspace_lock(), office.LocalServer(("127.0.0.1", 0), DesktopHandler) as server:
-            server.start_path = "/" + secrets.token_urlsafe(32)
-            office.boot()
-            office.providers.refresh_auth_async()
-            office.providers.refresh_quota_async(on_done=lambda: office.broadcast("auth", {}))
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            try:
-                show("http://" + server.apphost + server.start_path,
-                     lambda: kernel.WaitForSingleObject(event, 0) == 0)
-            finally:
-                office.on_result = None
-                office.close_sse()
-                server.shutdown()
+        _serve(lambda: kernel.WaitForSingleObject(event, 0) == 0)
     finally:
         kernel.CloseHandle(event)
+
+
+def _serve(requested=None):
+    with office.workspace_lock(), office.LocalServer(("127.0.0.1", 0), DesktopHandler) as server:
+        server.start_path = "/" + secrets.token_urlsafe(32)
+        office.boot()
+        office.providers.refresh_auth_async()
+        office.providers.refresh_quota_async(on_done=lambda: office.broadcast("auth", {}))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            show("http://" + server.apphost + server.start_path, requested)
+        finally:
+            office.on_result = None
+            office.on_minimize = None
+            office.close_sse()
+            server.shutdown()
 
 
 def compute_window_bounds(work_areas, primary_area, saved_bounds=None, default_size=(1240, 800), min_size=(820, 580)):
@@ -117,6 +125,8 @@ def compute_window_bounds(work_areas, primary_area, saved_bounds=None, default_s
 
 def _get_windows_work_areas():
     """Return logical (x, y, w, h) work areas respecting Windows taskbar and DPI scaling."""
+    from ctypes import wintypes
+
     class RECT(ctypes.Structure):
         _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG), ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
 
@@ -150,25 +160,74 @@ def compute_min_size(window_size, desired_min=(820, 580)):
     return (min(int(desired_min[0]), int(w)), min(int(desired_min[1]), int(h)))
 
 
+def _has_active_work():
+    with office.LOCK:
+        return any(office.e.pending(t) or office.e.active_run(t) for t in office.read()["tasks"])
+
+
+def _mac_bounds(frame):
+    return tuple(map(int, (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height)))
+
+
+def _get_mac_work_areas():
+    from AppKit import NSApplication, NSScreen
+
+    NSApplication.sharedApplication()
+    areas = [_mac_bounds(screen.visibleFrame()) for screen in NSScreen.screens()]
+    return areas, _mac_bounds(NSScreen.mainScreen().visibleFrame())
+
+
+def _attach_mac(win, bounds):
+    import AppKit
+    from PyObjCTools import AppHelper
+
+    def set_frame():
+        # Cocoa의 왼쪽 아래 원점을 그대로 저장해 보조 모니터에서도 좌표를 유지합니다.
+        win.native.setFrame_display_(AppKit.NSMakeRect(*bounds), True)
+
+    def before_close():
+        if _has_active_work():
+            win.minimize()
+            return False
+        if not win.native.styleMask() & AppKit.NSWindowStyleMaskFullScreen:
+            x, y, w, h = _mac_bounds(win.native.frame())
+            office.write_prefs({"win_bounds": {"x": x, "y": y, "w": w, "h": h}})
+
+    def notify():
+        if not win.native.isKeyWindow():
+            AppKit.NSApp.requestUserAttention_(AppKit.NSInformationalRequest)
+
+    office.on_result = lambda agent, status: AppHelper.callAfter(notify)
+    office.on_minimize = win.minimize
+    win.events.before_show += set_frame
+    win.events.closing += before_close
+
+
 def show(url, requested):
     import webview
 
     webview.settings["ALLOW_DOWNLOADS"] = True
     prefs = office.read_prefs()
     bg = "#0f1115" if prefs.get("theme") == "dark" else "#f8f9fb"
-    areas, primary = _get_windows_work_areas()
+    mac = sys.platform == "darwin"
+    areas, primary = _get_mac_work_areas() if mac else _get_windows_work_areas()
     wx, wy, ww, wh = compute_window_bounds(areas, primary, prefs.get("win_bounds"))
     mw, mh = compute_min_size((ww, wh))
     win = webview.create_window(
         "Agent Office",
         url,
-        x=wx,
-        y=wy,
+        x=None if mac else wx,
+        y=None if mac else wy,
         width=ww,
         height=wh,
         min_size=(mw, mh),
         background_color=bg,
     )
+    if mac:
+        _attach_mac(win, (wx, wy, ww, wh))
+        webview.start(gui="cocoa", private_mode=True)
+        return
+
     notices = queue.SimpleQueue()
     office.on_result = lambda agent, status: notices.put((agent, status))
     handles = []
@@ -177,7 +236,7 @@ def show(url, requested):
         if handles:
             win.hide()
 
-    win.expose(minimize_to_tray)
+    office.on_minimize = minimize_to_tray
 
     def attach():
         import System.Drawing as drawing
@@ -218,9 +277,7 @@ def show(url, requested):
             form.Close()
 
         def before_close():
-            with office.LOCK:
-                busy = any(office.e.pending(t) or office.e.active_run(t) for t in office.read()["tasks"])
-            if busy:
+            if _has_active_work():
                 form.Hide()
                 tray.ShowBalloonTip(4000, "Agent Office", "AI 작업 중에는 트레이에서 계속 실행됩니다.",
                                     forms.ToolTipIcon.Info)
@@ -270,5 +327,13 @@ if __name__ == "__main__":
     except Exception as exc:
         if sys.stderr:
             traceback.print_exc()
-        ctypes.windll.user32.MessageBoxW(None, "앱을 열 수 없습니다.\n" + str(exc), "Agent Office", 16)
+        if sys.platform == "darwin":
+            from AppKit import NSAlert, NSApplication
+            NSApplication.sharedApplication()
+            alert = NSAlert.alloc().init()
+            alert.setMessageText_("Agent Office를 열 수 없습니다.")
+            alert.setInformativeText_(str(exc))
+            alert.runModal()
+        elif sys.platform == "win32":
+            ctypes.windll.user32.MessageBoxW(None, "앱을 열 수 없습니다.\n" + str(exc), "Agent Office", 16)
         sys.exit(1)

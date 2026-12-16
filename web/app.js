@@ -3,6 +3,8 @@
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
+const isMac = navigator.platform.startsWith('Mac');
+const shortcutKey = isMac ? '⌘' : 'Ctrl';
 
 const ICONS = {
   home: 'M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z',
@@ -725,6 +727,7 @@ async function load(restoreLast = false) {
   prevRunningMap = new Map(nextDb.tasks.filter(isTaskBusy).map(t => [t.id, t.title]));
 
   db = nextDb;
+  document.body.classList.toggle('desktop', !!r.desktop);
   available = r.available || {};
   providerInfo = r.providers || {};
   prefs = r.prefs || prefs;
@@ -901,7 +904,7 @@ function renderSidebar() {
       ${btn('toggle-side', ic(prefs.sidebar_collapsed ? 'chevR' : 'panelL', 15), 'icon-btn desktop-collapse-btn', '', prefs.sidebar_collapsed ? '사이드바 펼치기' : '사이드바 접기')}
     </div>
     <div class="side-cta-wrap">
-      ${btn('new', `${ic('plus', 15)}<span>새 방</span><kbd>Ctrl N</kbd>`, 'side-cta', '', '새 작업방 만들기 (Ctrl+N)')}
+      ${btn('new', `${ic('plus', 15)}<span>새 방</span><kbd>${shortcutKey} N</kbd>`, 'side-cta', '', `새 작업방 만들기 (${shortcutKey}+N)`)}
     </div>
     <div class="side-search-wrap">
       <input id="side-search" type="search" placeholder="방 검색..." value="${E(sideSearch)}">
@@ -926,7 +929,7 @@ function renderSidebar() {
     <div class="side-foot">
       <div class="side-status" title="로컬 SQLite 저장"><i class="side-status-dot"></i><span>로컬 저장소</span></div>
       ${btn('cycle-theme', ic(themeIcon, 15), 'icon-btn', '', '테마 전환')}
-      ${btn('tray', ic('chevD', 15), 'icon-btn tray-only', '', '트레이로 숨기기')}
+      ${btn('tray', ic('chevD', 15), 'icon-btn tray-only', '', isMac ? 'Dock으로 최소화' : '트레이로 숨기기')}
     </div>`;
 }
 
@@ -946,9 +949,9 @@ function renderTopBar() {
       ${isChat ? `${btn('go', E(project(r.pid)?.name || '개인 업무'), '', r.pid)}${ic('chevR', 13)}<strong>${E(r.title)}</strong>` : `<strong>${E(title)}</strong>`}
     </div>
     <div class="spacer"></div>
-    ${btn('cmd', `${ic('search', 14)}<span>빠른 검색</span><kbd>Ctrl K</kbd>`, 'search-trigger', '', '빠른 검색 (Ctrl+K)')}
+    ${btn('cmd', `${ic('search', 14)}<span>빠른 검색</span><kbd>${shortcutKey} K</kbd>`, 'search-trigger', '', `빠른 검색 (${shortcutKey}+K)`)}
     ${isChat ? btn('toggle-inspector', ic('panelR', 15), 'icon-btn' + (inspActive ? ' active' : ''), '', '오른쪽 역할·결과물 패널 토글') : ''}
-    ${btn('new', `${ic('plus', 14)}새 방`, 'btn btn-primary btn-sm mobile-only', '', '새 방 (Ctrl+N)')}`;
+    ${btn('new', `${ic('plus', 14)}새 방`, 'btn btn-primary btn-sm mobile-only', '', `새 방 (${shortcutKey}+N)`)}`;
 }
 
 // ==================== 3-Pane Chat Room View ====================
@@ -1515,8 +1518,8 @@ function renderSettings() {
       <section class="surface surface-pad">
         <h2>키보드 단축키</h2>
         <div class="shortcut-list">
-          <div class="shortcut-row"><span>빠른 전체 검색</span><kbd>Ctrl + K</kbd></div>
-          <div class="shortcut-row"><span>새 작업방 만들기</span><kbd>Ctrl + N</kbd></div>
+          <div class="shortcut-row"><span>빠른 전체 검색</span><kbd>${shortcutKey} + K</kbd></div>
+          <div class="shortcut-row"><span>새 작업방 만들기</span><kbd>${shortcutKey} + N</kbd></div>
           <div class="shortcut-row"><span>채팅 전송 / 줄바꿈</span><kbd>Enter / Shift+Enter</kbd></div>
           <div class="shortcut-row"><span>모달 · 패널 닫기</span><kbd>Esc</kbd></div>
         </div>
@@ -1714,7 +1717,7 @@ function updateCommandResults(query) {
     items.push({ group: '작업방', icon: 'chat', label: t.title, meta: `${project(t.pid)?.name || ''} · ${STATUS_LABELS[t.status]}`, run: () => go('chat', t.id) });
   }
   const cmds = [
-    { group: '빠른 명령', icon: 'plus', label: '새 작업방 만들기', meta: 'Ctrl+N', run: () => openTaskForm(null) },
+    { group: '빠른 명령', icon: 'plus', label: '새 작업방 만들기', meta: `${shortcutKey}+N`, run: () => openTaskForm(null) },
     { group: '빠른 명령', icon: 'list', label: '전체 업무 목록 보기', meta: '화면', run: () => go('all') },
     { group: '빠른 명령', icon: 'cpu', label: 'AI 관리 열기', meta: '화면', run: () => go('team') },
     { group: '빠른 명령', icon: 'refresh', label: 'CLI · 로그인 상태 다시 확인', meta: '실행', run: () => refreshAuthStatus(false) },
@@ -1946,6 +1949,7 @@ document.addEventListener('click', async ev => {
     case 'force-close': closeModal(true); break;
     case 'close-overlays': closeOverlays(); break;
     case 'menu': document.body.classList.toggle('nav-open'); break;
+    case 'tray': await api({ op: 'minimize' }); break;
     case 'toggle-side': await savePrefs({ sidebar_collapsed: !prefs.sidebar_collapsed }); renderSidebar(); break;
     case 'toggle-inspector':
       if (window.innerWidth <= 1100) { document.body.classList.toggle('inspector-drawer-open'); renderTopBar(); }
@@ -2401,8 +2405,6 @@ window.addEventListener('focus', () => {
   else if (db && !busy) { refreshQuotaSilently(45000); }
 });
 window.addEventListener('hashchange', route);
-window.addEventListener('pywebviewready', () => document.body.classList.add('desktop'));
-if (window.pywebview?.api?.minimize_to_tray) document.body.classList.add('desktop');
 
 load(true).then(connectSSE);
 
